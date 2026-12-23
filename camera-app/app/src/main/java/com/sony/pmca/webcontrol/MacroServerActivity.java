@@ -13,6 +13,7 @@ import android.os.BatteryManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.text.format.Formatter;
 import android.util.Pair;
 import android.view.SurfaceHolder;
@@ -58,6 +59,7 @@ public class MacroServerActivity extends BaseActivity implements SurfaceHolder.C
 
     private WifiManager m_wifiManager;
     private WifiManager.WifiLock m_wifiLock;
+    private PowerManager.WakeLock m_cpuWakeLock;
     private BroadcastReceiver m_networkStateReceiver;
     private BroadcastReceiver m_batteryReceiver;
     private MacroHttpServer m_httpServer;
@@ -118,6 +120,7 @@ public class MacroServerActivity extends BaseActivity implements SurfaceHolder.C
             @Override
             public void onReceive(Context context, Intent intent) {
                 updateWifiStatus();
+                maybeReconnectWifi(intent);
             }
         };
         m_batteryReceiver = new BroadcastReceiver() {
@@ -149,6 +152,20 @@ public class MacroServerActivity extends BaseActivity implements SurfaceHolder.C
             }
         } catch (Throwable t) {
             Logger.error("Wi-Fi init error: " + t.toString());
+        }
+
+        // Keep the CPU awake so the Wi-Fi stack is never starved while streaming.
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (m_cpuWakeLock == null) {
+                m_cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WebControl:CpuLock");
+                m_cpuWakeLock.setReferenceCounted(false);
+            }
+            if (!m_cpuWakeLock.isHeld()) {
+                m_cpuWakeLock.acquire();
+            }
+        } catch (Throwable t) {
+            Logger.error("WakeLock init error: " + t.toString());
         }
 
         startHttpServerWithFallback();
@@ -553,6 +570,13 @@ public class MacroServerActivity extends BaseActivity implements SurfaceHolder.C
         // PATCH: do NOT disable Wi-Fi on pause (kept connection stable)
         setAutoPowerOffMode(true);
 
+        try {
+            if (m_cpuWakeLock != null && m_cpuWakeLock.isHeld()) {
+                m_cpuWakeLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+
         m_liveViewManager.stop();
 
         if (m_camera != null) {
@@ -678,6 +702,36 @@ public class MacroServerActivity extends BaseActivity implements SurfaceHolder.C
             }
         } catch (Throwable t) {
             m_tvWifiStatus.setText("Wi-Fi: error");
+        }
+    }
+
+    // If the Wi-Fi link drops (e.g. a weak 2.4GHz signal when the camera is moved),
+    // nudge the supplicant to re-associate immediately instead of waiting for its
+    // own slow retry. Keeps the connection self-healing after brief RF dropouts.
+    private void maybeReconnectWifi(Intent intent) {
+        try {
+            NetworkInfo ni = null;
+            if (intent != null) {
+                ni = (NetworkInfo) intent.getParcelableExtra(WifiManager.EXTRA_NETWORK_INFO);
+            }
+            if (ni == null) {
+                return;
+            }
+            NetworkInfo.DetailedState state = ni.getDetailedState();
+            boolean inProgress = state == NetworkInfo.DetailedState.CONNECTING
+                    || state == NetworkInfo.DetailedState.AUTHENTICATING
+                    || state == NetworkInfo.DetailedState.OBTAINING_IPADDR
+                    || state == NetworkInfo.DetailedState.CONNECTED;
+            if (!ni.isConnected() && !inProgress) {
+                Logger.info("Wi-Fi dropped (" + state.name() + "), forcing reconnect");
+                try {
+                    m_wifiManager.setWifiEnabled(true);
+                } catch (Throwable ignored) {
+                }
+                m_wifiManager.reconnect();
+            }
+        } catch (Throwable t) {
+            Logger.error("maybeReconnectWifi error: " + t.toString());
         }
     }
 
