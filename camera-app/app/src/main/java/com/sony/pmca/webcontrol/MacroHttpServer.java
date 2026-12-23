@@ -25,6 +25,10 @@ import fi.iki.elonen.NanoHTTPD;
 public class MacroHttpServer extends NanoHTTPD {
     public static final int DEFAULT_PORT = 8080;
 
+    // Max time a single MJPEG socket write may block before the watchdog closes the
+    // stream. Prevents a dead client (dropped Wi-Fi) from hanging a writer thread forever.
+    private static final long MJPEG_WRITE_TIMEOUT_MS = 3000L;
+
     private static final Response.IStatus STATUS_GATEWAY_TIMEOUT = new Response.IStatus() {
         @Override
         public int getRequestStatus() {
@@ -439,7 +443,41 @@ public class MacroHttpServer extends NanoHTTPD {
         }
 
         @Override
-        protected void send(OutputStream outputStream) {
+        protected void send(final OutputStream outputStream) {
+            // Watchdog guards against a socket write that blocks forever on a dead
+            // client (e.g. the camera's Wi-Fi link dropped mid-frame). Java blocking
+            // writes honour no timeout, so a stuck write() would never reach the catch
+            // below, pile up threads + frame buffers, exhaust the ~25MB heap and freeze
+            // the whole camera. If a write stalls past MJPEG_WRITE_TIMEOUT_MS we close
+            // the stream from the watchdog, which makes the stuck write throw so this
+            // thread can exit and release its client slot.
+            final java.util.concurrent.atomic.AtomicLong writeStartMs =
+                    new java.util.concurrent.atomic.AtomicLong(0);
+            final java.util.concurrent.atomic.AtomicBoolean finished =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            Thread watchdog = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (!finished.get()) {
+                        long started = writeStartMs.get();
+                        if (started != 0 && (System.currentTimeMillis() - started) > MJPEG_WRITE_TIMEOUT_MS) {
+                            try {
+                                outputStream.close();
+                            } catch (Throwable ignored) {
+                            }
+                            return;
+                        }
+                        try {
+                            Thread.sleep(250);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+                }
+            }, "MjpegWatchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
+
             try {
                 String headers = "HTTP/1.1 200 OK\r\n"
                         + "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
@@ -448,12 +486,14 @@ public class MacroHttpServer extends NanoHTTPD {
                         + "Access-Control-Allow-Origin: *\r\n"
                         + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                         + "Access-Control-Allow-Headers: Content-Type\r\n\r\n";
+                writeStartMs.set(System.currentTimeMillis());
                 outputStream.write(headers.getBytes("UTF-8"));
                 outputStream.flush();
+                writeStartMs.set(0);
 
                 long lastSeq = -1;
                 LiveViewManager liveView = m_activity.getLiveViewManager();
-                while (true) {
+                while (!m_client.closed) {
                     LiveViewManager.LiveViewFrame frame = liveView.waitForNextFrame(m_client, lastSeq, 2000);
                     if (frame == null) {
                         break;
@@ -465,14 +505,22 @@ public class MacroHttpServer extends NanoHTTPD {
                     String partHeader = "--frame\r\n"
                             + "Content-Type: image/jpeg\r\n"
                             + "Content-Length: " + frame.jpeg.length + "\r\n\r\n";
+                    writeStartMs.set(System.currentTimeMillis());
                     outputStream.write(partHeader.getBytes("UTF-8"));
                     outputStream.write(frame.jpeg);
                     outputStream.write("\r\n".getBytes("UTF-8"));
                     outputStream.flush();
+                    writeStartMs.set(0);
                 }
-            } catch (IOException ignored) {
-                // Client disconnected
+            } catch (Throwable ignored) {
+                // Client disconnected, watchdog closed a stuck socket, or OOM — exit cleanly.
             } finally {
+                finished.set(true);
+                watchdog.interrupt();
+                try {
+                    outputStream.close();
+                } catch (Throwable ignored) {
+                }
                 m_activity.getLiveViewManager().releaseMjpegClient(m_client);
             }
         }

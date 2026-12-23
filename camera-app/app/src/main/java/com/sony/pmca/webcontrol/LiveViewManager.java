@@ -14,7 +14,7 @@ import java.util.ArrayList;
  * thread-safe frame delivery to MJPEG / snapshot HTTP clients.
  */
 public class LiveViewManager {
-    public static final int MAX_MJPEG_CLIENTS = 3;
+    public static final int MAX_MJPEG_CLIENTS = 1;
     private static final int LIVEVIEW_BUF_CAPACITY = 128 * 1024;
 
     public static final class MjpegClient {
@@ -245,13 +245,13 @@ public class LiveViewManager {
                 if (!m_liveviewRunning) {
                     break;
                 }
+                // Target ~24 fps (1000/24 ~= 42ms). Balances smoothness against
+                // load on the camera's weak CPU / 2.4GHz Wi-Fi.
                 int clientCount = m_mjpegClientList.size();
                 if (clientCount <= 1) {
-                    intervalMs = 33;
-                } else if (clientCount == 2) {
-                    intervalMs = 50;
+                    intervalMs = 42;
                 } else {
-                    intervalMs = 85;
+                    intervalMs = 60;
                 }
             }
 
