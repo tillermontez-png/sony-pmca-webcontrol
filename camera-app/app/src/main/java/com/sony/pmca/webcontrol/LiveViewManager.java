@@ -255,11 +255,20 @@ public class LiveViewManager {
                 }
             }
 
+            long frameStart = System.currentTimeMillis();
             fetchPreviewFrame(intervalMs);
 
-            try {
-                Thread.sleep(intervalMs);
-            } catch (InterruptedException ignored) {
+            // Sleep only the REMAINDER of the target period, not the full interval
+            // on top of the fetch. The hardware preview is ~30 fps, so targeting a
+            // total period of intervalMs (not fetch + intervalMs) roughly doubles
+            // the delivered frame rate.
+            long elapsed = System.currentTimeMillis() - frameStart;
+            long toSleep = intervalMs - elapsed;
+            if (toSleep > 2) {
+                try {
+                    Thread.sleep(toSleep);
+                } catch (InterruptedException ignored) {
+                }
             }
         }
     }
