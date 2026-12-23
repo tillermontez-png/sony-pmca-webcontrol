@@ -18,6 +18,7 @@ import android.util.Pair;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.TextView;
 
 import com.github.ma1co.pmcademo.app.BaseActivity;
@@ -56,6 +57,7 @@ public class MacroServerActivity extends BaseActivity implements SurfaceHolder.C
     private boolean m_statusBarsVisible = true;
 
     private WifiManager m_wifiManager;
+    private WifiManager.WifiLock m_wifiLock;
     private BroadcastReceiver m_networkStateReceiver;
     private BroadcastReceiver m_batteryReceiver;
     private MacroHttpServer m_httpServer;
@@ -98,6 +100,7 @@ public class MacroServerActivity extends BaseActivity implements SurfaceHolder.C
         super.onCreate(savedInstanceState);
         Thread.setDefaultUncaughtExceptionHandler(new CustomExceptionHandler());
         setContentView(R.layout.activity_macro_server);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         SurfaceView surfaceView = (SurfaceView) findViewById(R.id.surfaceView);
         m_surfaceHolder = surfaceView.getHolder();
@@ -137,6 +140,13 @@ public class MacroServerActivity extends BaseActivity implements SurfaceHolder.C
         }
         try {
             m_wifiManager.setWifiEnabled(true);
+            if (m_wifiLock == null) {
+                m_wifiLock = m_wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL, "WebControl:WifiLock");
+                m_wifiLock.setReferenceCounted(false);
+            }
+            if (!m_wifiLock.isHeld()) {
+                m_wifiLock.acquire();
+            }
         } catch (Throwable t) {
             Logger.error("Wi-Fi init error: " + t.toString());
         }
@@ -540,10 +550,7 @@ public class MacroServerActivity extends BaseActivity implements SurfaceHolder.C
             unregisterReceiver(m_batteryReceiver);
         } catch (Throwable ignored) {
         }
-        try {
-            m_wifiManager.setWifiEnabled(false);
-        } catch (Throwable ignored) {
-        }
+        // PATCH: do NOT disable Wi-Fi on pause (kept connection stable)
         setAutoPowerOffMode(true);
 
         m_liveViewManager.stop();
